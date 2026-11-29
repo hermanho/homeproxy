@@ -100,7 +100,7 @@ jobs:
         env:
           # Keep package versioning tied to the event's exact commit, even
           # when the commit only changes workflow or documentation files.
-          SOURCE_COMMIT: ${{ github.sha }}
+          SOURCE_COMMIT: 43c77f9
         run: |
           mkdir -p ci-output/feed
           pushd .github
@@ -124,6 +124,27 @@ jobs:
         with:
           name: unsigned-${{ github.sha }}.apk
           path: ci-output/feed/luci-app-homeproxy-*.apk
+          archive: false
+          if-no-files-found: error
+
+      - name: Rebuild installed HomeProxy rollback APK
+        if: github.event_name == 'pull_request'
+        env:
+          SOURCE_COMMIT: 75ec95b9fdbc46b59542e0ba48a51b57bf3bffec
+        run: |
+          git fetch origin "$SOURCE_COMMIT"
+          git worktree add --detach "$RUNNER_TEMP/homeproxy-rollback" "$SOURCE_COMMIT"
+          cd "$RUNNER_TEMP/homeproxy-rollback"
+          fakeroot bash .github/build-pkg.sh apk
+          mkdir -p "$GITHUB_WORKSPACE/ci-output/rollback"
+          mv .github/luci-app-homeproxy-*.apk "$GITHUB_WORKSPACE/ci-output/rollback/"
+
+      - name: Upload rollback APK
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: homeproxy-installed-rollback
+          path: ci-output/rollback/*.apk
           archive: false
           if-no-files-found: error
 
