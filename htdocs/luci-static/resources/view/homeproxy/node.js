@@ -470,18 +470,16 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
 
 	o = s.option(form.Value, 'address', _('Address'));
 	o.datatype = 'host';
-	o.depends({'type': 'direct', '!reverse': true});
-	o.depends({'type': 'bridge', '!reverse': true});
-	o.depends({'type': 'snell', '!reverse': true});
-	o.depends({'type': 'openconnect', '!reverse': true});
-	o.depends({'type': 'openvpn', '!reverse': true});
+	['anytls', 'http', 'hysteria', 'hysteria2', 'shadowsocks', 'shadowtls',
+	 'snell', 'socks', 'ssh', 'openconnect', 'openvpn', 'trojan', 'tuic',
+	 'wireguard', 'vless', 'vmess'].forEach(function(type) { o.depends('type', type); });
 	o.rmempty = false;
 
 	o = s.option(form.Value, 'port', _('Port'));
 	o.datatype = 'port';
-	o.depends({'type': 'direct', '!reverse': true});
-	o.depends({'type': 'snell', '!reverse': true});
-	o.depends({'type': 'openvpn', '!reverse': true});
+	['anytls', 'http', 'hysteria', 'hysteria2', 'shadowsocks', 'shadowtls',
+	 'snell', 'socks', 'ssh', 'openvpn', 'trojan', 'tuic', 'wireguard',
+	 'vless', 'vmess'].forEach(function(type) { o.depends('type', type); });
 	o.rmempty = false;
 
 	o = s.option(form.Value, 'username', _('Username'));

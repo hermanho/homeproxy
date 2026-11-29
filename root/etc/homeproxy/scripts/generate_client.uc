@@ -247,7 +247,8 @@ function generate_endpoint(node) {
 function generate_outbound(node) {
 	if (type(node) !== 'object' || isEmpty(node))
 		return null;
-	if (node.type === 'direct' && (!isEmpty(node.address) || !isEmpty(node.port)))
+	if (node.type === 'direct' && (!isEmpty(node.address) || !isEmpty(node.port) ||
+	    !isEmpty(node.override_address) || !isEmpty(node.override_port)))
 		die(sprintf("Direct node '%s' uses the removed destination override. Use a routing rule with Override address/port instead.", node.label || node['.name']));
 
 	const outbound = {
@@ -1016,7 +1017,7 @@ if (api_enabled)
 			enabled: true,
 			path: uci.get(uciconfig, ucimain, 'api_dashboard_path'),
 			download_url: uci.get(uciconfig, ucimain, 'api_dashboard_download_url'),
-			update_interval: strToTime(uci.get(uciconfig, ucimain, 'api_dashboard_update_interval'))
+			update_interval: uci.get(uciconfig, ucimain, 'api_dashboard_update_interval')
 		} : null
 	});
 
