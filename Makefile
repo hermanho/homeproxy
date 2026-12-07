@@ -8,9 +8,11 @@ LUCI_TITLE:=The modern ImmortalWrt proxy platform for ARM64/AMD64
 LUCI_PKGARCH:=all
 LUCI_DEPENDS:= \
 	+sing-box \
+	+ip-full \
 	+firewall4 \
 	+kmod-nft-tproxy \
 	+ucode-mod-digest
+LUCI_EXTRA_DEPENDS:=sing-box (>=1.14.0)
 
 PKG_NAME:=luci-app-homeproxy
 

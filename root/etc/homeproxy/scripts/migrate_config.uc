@@ -105,6 +105,15 @@ if (default_dns_server === 'block-dns') {
 if (!isEmpty(uci.get(uciconfig, ucidns, 'independent_cache')))
 	uci.delete(uciconfig, ucidns, 'independent_cache');
 
+/* Migrate the legacy rejected-response cache toggle to the full DNS cache. */
+const legacy_store_rdrc = uci.get(uciconfig, ucidns, 'cache_file_store_rdrc');
+if (isEmpty(uci.get(uciconfig, ucidns, 'cache_file_store_dns')) && !isEmpty(legacy_store_rdrc))
+	uci.set(uciconfig, ucidns, 'cache_file_store_dns', legacy_store_rdrc);
+if (!isEmpty(legacy_store_rdrc))
+	uci.delete(uciconfig, ucidns, 'cache_file_store_rdrc');
+if (!isEmpty(uci.get(uciconfig, ucidns, 'cache_file_rdrc_timeout')))
+	uci.delete(uciconfig, ucidns, 'cache_file_rdrc_timeout');
+
 const dns_server_migration = {};
 /* DNS servers options */
 uci.foreach(uciconfig, ucidnsserver, (cfg) => {

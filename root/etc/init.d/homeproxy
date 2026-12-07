@@ -253,8 +253,10 @@ start_service() {
 		mkdir -p "$HP_DIR/certs"
 	fi
 
-	# Update permissions for ujail
-	chown -R sing-box:sing-box "$RUN_DIR"
+	# Update permissions for ujail; Custom client runs as root.
+	if [ "$routing_mode" != "custom" ] || [ "$server_enabled" = "1" ]; then
+		chown -R sing-box:sing-box "$RUN_DIR"
+	fi
 
 	# Setup firewall
 	ucode "$HP_DIR/scripts/firewall_pre.uc"
@@ -336,9 +338,34 @@ service_stopped() {
 	ip tuntap del mode tun name "$tun_name" 2>"/dev/null"
 }
 
+preflight_reload_config() {
+	config_load "$CONF"
+
+	local routing_mode outbound_node server_enabled
+	config_get routing_mode "config" "routing_mode" "bypass_mainland_china"
+	[ "$routing_mode" = "custom" ] || return 0
+	config_get outbound_node "routing" "default_outbound" "nil"
+	config_get_bool server_enabled "server" "enabled" "0"
+	[ "$outbound_node" = "nil" ] && [ "$server_enabled" = "0" ] && return 0
+
+	mkdir -p "$RUN_DIR"
+	local candidate_file
+	candidate_file="$(mktemp "$RUN_DIR/.sing-box-c.preflight.XXXXXX")" || return 1
+
+	if ! ucode -S "$HP_DIR/scripts/generate_client.uc" "$candidate_file" 2>>"$LOG_PATH" ||
+	   [ ! -s "$candidate_file" ] || ! "$PROG" check --config "$candidate_file" 2>>"$LOG_PATH"; then
+		rm -f "$candidate_file"
+		log "Error: rejected Custom configuration; existing service was left running."
+		return 1
+	fi
+
+	rm -f "$candidate_file"
+}
+
 reload_service() {
 	log "Reloading service..."
 
+	preflight_reload_config || return 1
 	stop
 	start
 }
