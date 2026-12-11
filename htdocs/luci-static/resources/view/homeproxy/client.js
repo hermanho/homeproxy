@@ -953,14 +953,14 @@ return view.extend({
 			'If value is an IP address instead of prefix, <code>/32</code> or <code>/128</code> will be appended automatically.'));
 		so.datatype = 'or(cidr, ipaddr)';
 
-		so = ss.option(form.Flag, 'cache_file_store_rdrc', _('Store RDRC'),
-			_('Store rejected DNS response cache.<br/>' +
-			'The check results of <code>Address filter DNS rule items</code> will be cached until expiration.'));
-
-		so = ss.option(form.Value, 'cache_file_rdrc_timeout', _('RDRC timeout'),
-			_('Timeout of rejected DNS response cache in seconds. <code>604800 (7d)</code> is used by default.'));
-		so.datatype = 'uinteger';
-		so.depends('cache_file_store_rdrc', '1');
+		so = ss.option(form.Flag, 'cache_file_store_dns', _('Store DNS cache'),
+			_('Persist the full DNS cache in HomeProxy’s cache file across sing-box restarts.'));
+		so.default = so.disabled;
+		so.rmempty = false;
+		so.cfgvalue = function(section_id) {
+			const value = uci.get(data[0], section_id, 'cache_file_store_dns');
+			return value != null ? value : uci.get(data[0], section_id, 'cache_file_store_rdrc');
+		};
 		/* DNS settings end */
 
 		/* DNS servers start */
@@ -1176,6 +1176,17 @@ return view.extend({
 
 		so = ss.taboption('field_other', form.Flag, 'rule_set_ip_cidr_match_source', _('Rule set IP CIDR as source IP'),
 			_('Make IP CIDR in rule sets match the source IP.'));
+		so.modalonly = true;
+
+		so = ss.taboption('field_other', form.Flag, 'rule_set_ip_cidr_match_response', _('Rule set IP CIDR as response IP'),
+			_('Match destination IP CIDRs in this set against the DNS response. Before enabling for remote rule sets, review their contents and inline selectors: mixed domain/IP branches or inline selectors can change DNS matching. Local rule sets are detected automatically.'));
+		so.depends({ 'action': 'route', 'rule_set_ip_cidr_match_source': '0' });
+		so.validate = function(section_id, value) {
+			const rules = this.map.lookupOption('rule_set', section_id)[0]?.formvalue(section_id);
+			if (value === '1' && !rules?.length)
+				return _('Select at least one destination IP rule set.');
+			return true;
+		};
 		so.modalonly = true;
 
 		so = ss.taboption('field_other', form.Flag, 'rule_set_ip_cidr_accept_empty', _('Accept empty query response'),

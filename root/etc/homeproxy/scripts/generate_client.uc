@@ -7,13 +7,13 @@
 
 'use strict';
 
-import { readfile, writefile } from 'fs';
+import { mkstemp, readfile, writefile } from 'fs';
 import { isnan } from 'math';
 import { connect } from 'ubus';
 import { cursor } from 'uci';
 
 import {
-	isEmpty, parseURL, strToBool, strToInt, strToTime,
+	isEmpty, parseURL, strToBool, strToInt, strToTime, executeCommand, shellQuote,
 	removeBlankAttrs, validation, getFakeIPConfig, HP_DIR, RUN_DIR
 } from 'homeproxy';
 
@@ -57,7 +57,7 @@ const ipv6_support = uci.get(uciconfig, ucimain, 'ipv6_support') || '0';
 let main_node, main_udp_node, dedicated_udp_node, default_outbound, default_outbound_dns,
     domain_strategy, dns_server, china_dns_server, dns_default_strategy,
     dns_default_server, dns_disable_cache, dns_disable_cache_expire,
-    dns_reverse_mapping, dns_client_subnet, cache_file_store_rdrc, cache_file_rdrc_timeout,
+    dns_reverse_mapping, dns_client_subnet, cache_file_store_dns,
     direct_domain_list, proxy_domain_list;
 
 if (routing_mode !== 'custom') {
@@ -91,8 +91,9 @@ if (routing_mode !== 'custom') {
 	dns_disable_cache_expire = uci.get(uciconfig, ucidnssetting, 'disable_cache_expire');
 	dns_reverse_mapping = uci.get(uciconfig, ucidnssetting, 'reverse_mapping') || '0';
 	dns_client_subnet = uci.get(uciconfig, ucidnssetting, 'client_subnet');
-	cache_file_store_rdrc = uci.get(uciconfig, ucidnssetting, 'cache_file_store_rdrc'),
-	cache_file_rdrc_timeout = uci.get(uciconfig, ucidnssetting, 'cache_file_rdrc_timeout');
+	cache_file_store_dns = uci.get(uciconfig, ucidnssetting, 'cache_file_store_dns');
+	if (isEmpty(cache_file_store_dns))
+		cache_file_store_dns = uci.get(uciconfig, ucidnssetting, 'cache_file_store_rdrc');
 
 	/* Routing settings */
 	default_outbound = uci.get(uciconfig, uciroutingsetting, 'default_outbound') || 'nil';
@@ -180,6 +181,21 @@ function parse_dnsquery(strquery) {
 
 	return querys;
 
+}
+
+function parse_dnsresponsequery(strquery) {
+	const response_codes = [1, 28, 65];
+	const response_names = ['A', 'AAAA', 'HTTPS'];
+	const query_types = parse_dnsquery(strquery);
+	if (isEmpty(query_types))
+		return response_names;
+
+	let result = [];
+	for (let query_type in query_types)
+		if (index(response_codes, query_type) >= 0 || index(response_names, uc(query_type)) >= 0)
+			push(result, query_type);
+
+	return result;
 }
 
 function generate_endpoint(node) {
@@ -387,6 +403,8 @@ function get_resolver(cfg) {
 	}
 }
 
+const config = {};
+
 function get_ruleset(cfg) {
 	if (isEmpty(cfg))
 		return null;
@@ -396,9 +414,136 @@ function get_ruleset(cfg) {
 		push(rules, isEmpty(i) ? null : 'cfg-' + i + '-rule');
 	return rules;
 }
-/* Config helper end */
 
-const config = {};
+function inspect_headless_rules(rules, info) {
+	for (let rule in rules) {
+		if (rule.type === 'logical') {
+			inspect_headless_rules(rule.rules || [], info);
+			continue;
+		}
+
+		if (!isEmpty(rule.ip_cidr) || !isEmpty(rule.ip_set))
+			info.has_ip = true;
+		if (!isEmpty(rule.query_type))
+			info.has_query_type = true;
+	}
+}
+
+const ruleset_metadata_cache = {};
+
+function executeCommandUnbounded(command) {
+	const stdout = mkstemp();
+	const stderr = mkstemp();
+	const exitcode = system(`${command} >&${stdout.fileno()} 2>&${stderr.fileno()}`);
+	stdout.seek(0);
+	let output_text = '';
+	for (;;) {
+		const chunk = stdout.read(65536);
+		if (isEmpty(chunk))
+			break;
+		output_text += chunk;
+	}
+	stderr.seek(0);
+	const error_text = stderr.read(65536) || '';
+	stdout.close();
+	stderr.close();
+	return { exitcode, stdout: output_text, stderr: error_text };
+}
+
+function get_ruleset_metadata(names) {
+	const info = {
+		known: true, has_ip: false, has_query_type: false,
+		remote_opaque: false, local_opaque: false
+	};
+	if (isEmpty(names))
+		return info;
+	const cache_key = join('\n', names);
+	if (ruleset_metadata_cache[cache_key])
+		return ruleset_metadata_cache[cache_key];
+
+	for (let name in names) {
+		const cfg = uci.get_all(uciconfig, name);
+		if (isEmpty(cfg) || cfg.enabled !== '1') {
+			info.known = false;
+			continue;
+		}
+		if (cfg.type !== 'local') {
+			info.known = false;
+			if (cfg.type === 'remote')
+				info.remote_opaque = true;
+			continue;
+		}
+		if (!cfg.path || (cfg.format !== 'source' && cfg.format !== 'binary')) {
+			info.known = false;
+			info.local_opaque = true;
+			continue;
+		}
+
+		let source_text;
+		if (cfg.format === 'binary') {
+			const command = '/usr/bin/sing-box rule-set decompile ' +
+				shellQuote(cfg.path) + ' -o /dev/stdout';
+			const result = executeCommandUnbounded(command);
+			if (result.exitcode !== 0 || isEmpty(result.stdout)) {
+				info.known = false;
+				info.local_opaque = true;
+				continue;
+			}
+			source_text = result.stdout;
+		} else {
+			source_text = readfile(cfg.path);
+		}
+		let source;
+		try { source = json(source_text); }
+		catch (e) { info.known = false; info.local_opaque = true; }
+		if (isEmpty(source) || type(source.rules) !== 'array' || isEmpty(source.rules)) {
+			info.known = false;
+			info.local_opaque = true;
+			continue;
+		}
+		inspect_headless_rules(source.rules, info);
+	}
+
+	ruleset_metadata_cache[cache_key] = info;
+	return info;
+}
+
+function get_ruleset_http_client(outbound_tag) {
+	const effective_outbound = outbound_tag || config.route.final || config.outbounds?.[0]?.tag || 'direct-out';
+	const tag = 'ruleset-http-' + effective_outbound;
+	if (!config.http_clients)
+		config.http_clients = [];
+	for (let client in config.http_clients)
+		if (client.tag === tag)
+			return tag;
+
+	let selected_outbound;
+	for (let outbound in config.outbounds)
+		if (outbound.tag === effective_outbound) {
+			selected_outbound = outbound;
+			break;
+		}
+
+	let native_direct = effective_outbound === 'direct-out';
+	if (!native_direct && selected_outbound?.type === 'direct') {
+		native_direct = true;
+		for (let key in ['routing_mark', 'bind_interface', 'detour', 'domain_resolver',
+			'tcp_fast_open', 'tcp_multi_path', 'udp_fragment'])
+			if (!isEmpty(selected_outbound[key])) {
+				native_direct = false;
+				break;
+			}
+	}
+
+	const client = { tag };
+	if (native_direct)
+		client.routing_mark = selected_outbound?.routing_mark;
+	else
+		client.detour = effective_outbound;
+	push(config.http_clients, client);
+	return tag;
+}
+/* Config helper end */
 
 /* Log */
 config.log = {
@@ -554,11 +699,11 @@ if (!isEmpty(main_node)) {
 			};
 			/* Domain-only rule sets must not contain response IP filters. */
 			push(config.dns.rules, {
-				...matcher, query_type: ['A'], action: 'route', server: 'fakeip-dns',
+				...matcher, inbound: 'dns-in', query_type: ['A'], action: 'route', server: 'fakeip-dns',
 				rewrite_ttl: fakeip.ttl
 			});
 			push(config.dns.rules, {
-				...matcher, query_type: ['AAAA', 'HTTPS', 'SVCB'],
+				...matcher, inbound: 'dns-in', query_type: ['AAAA', 'HTTPS', 'SVCB'],
 				action: 'predefined', rcode: 'NOERROR'
 			});
 			count++;
@@ -596,11 +741,58 @@ if (!isEmpty(main_node)) {
 	});
 
 	/* DNS rules */
+	let modern_dns_rules = fakeip.enabled;
+	const dns_rule_set_metadata = {};
 	uci.foreach(uciconfig, ucidnsrule, (cfg) => {
 		if (cfg.enabled !== '1')
 			return;
 
-		push(config.dns.rules, {
+		const metadata = get_ruleset_metadata(cfg.rule_set);
+		dns_rule_set_metadata[cfg['.name']] = metadata;
+		if (!isEmpty(parse_dnsquery(cfg.query_type)) ||
+		    strToInt(cfg.ip_version) in [4, 6] || strToBool(cfg.rule_set_ip_cidr_match_response) ||
+		    strToBool(cfg.rule_set_ip_cidr_match_source) || metadata.has_query_type)
+			modern_dns_rules = true;
+	});
+	let source_context_added = false;
+
+	let preceding_dns_strategy_override = false;
+	let pending_dns_route_options = null;
+	let flushed_dns_route_options = false;
+	uci.foreach(uciconfig, ucidnsrule, (cfg) => {
+		if (cfg.enabled !== '1')
+			return;
+
+		const action = cfg.action || 'route';
+		const has_rule_set = !isEmpty(cfg.rule_set);
+		const rule_set_metadata = dns_rule_set_metadata[cfg['.name']] ||
+			{ known: false, has_ip: false, has_query_type: false, remote_opaque: false, local_opaque: false };
+		const source_ip_set = strToBool(cfg.rule_set_ip_cidr_match_source);
+		const explicit_response_ip_set = strToBool(cfg.rule_set_ip_cidr_match_response);
+		const response_ip_set = explicit_response_ip_set ||
+			(modern_dns_rules && action === 'route' && !source_ip_set &&
+			 rule_set_metadata.known && rule_set_metadata.has_ip);
+		if (modern_dns_rules && has_rule_set && rule_set_metadata.local_opaque &&
+		    !source_ip_set && !explicit_response_ip_set)
+			die(sprintf("DNS rule '%s' references a local rule set that could not be inspected for IP CIDRs. Use a readable source file or explicitly select response-IP matching.\n", cfg.label || cfg['.name']));
+		if (modern_dns_rules && has_rule_set && rule_set_metadata.remote_opaque &&
+		    rule_set_metadata.has_ip && !source_ip_set && !explicit_response_ip_set)
+			die(sprintf("DNS rule '%s' combines a locally confirmed IP-CIDR rule set with an opaque remote rule set. Select response-IP matching explicitly to avoid guessing about remote rule content.\n", cfg.label || cfg['.name']));
+		if (modern_dns_rules && has_rule_set && rule_set_metadata.remote_opaque &&
+		    !source_ip_set && !explicit_response_ip_set)
+			warn(sprintf("DNS rule '%s' references remote rule set(s) [%s] whose contents are not inspected; DNS response IP matching is disabled. Review the rule sets and inline selectors before enabling 'Rule set IP CIDR as response IP': mixed domain/IP branches or inline selectors can change DNS matching. Native fetching, detour, and refresh remain enabled.\n", cfg.label || cfg['.name'], join(', ', cfg.rule_set)));
+		if (source_ip_set && response_ip_set)
+			die(sprintf("DNS rule '%s' cannot enable both source-IP and destination-IP rule-set matching.\n", cfg.label || cfg['.name']));
+		if ((source_ip_set || response_ip_set) && !has_rule_set)
+			die(sprintf("DNS rule '%s' requires at least one rule set for IP matching.\n", cfg.label || cfg['.name']));
+		if (source_ip_set && (!isEmpty(cfg.ip_cidr) || strToBool(cfg.ip_is_private)))
+			die(sprintf("DNS rule '%s' combines source-IP rule-set matching with direct destination-IP filters, which cannot be migrated safely.\n", cfg.label || cfg['.name']));
+		const has_preceding_strategy_override = preceding_dns_strategy_override;
+		if (action === 'route-options' && !isEmpty(cfg.domain_strategy) &&
+		    cfg.domain_strategy !== dns_default_strategy)
+			preceding_dns_strategy_override = true;
+
+		const rule = {
 			ip_version: strToInt(cfg.ip_version),
 			query_type: parse_dnsquery(cfg.query_type),
 			network: cfg.network,
@@ -623,10 +815,10 @@ if (!isEmpty(main_node)) {
 			user: cfg.user,
 			rule_set: get_ruleset(cfg.rule_set),
 			rule_set_ip_cidr_match_source: strToBool(cfg.rule_set_ip_cidr_match_source),
-			rule_set_ip_cidr_accept_empty: strToBool(cfg.rule_set_ip_cidr_accept_empty),
+			rule_set_ip_cidr_accept_empty: has_rule_set ? strToBool(cfg.rule_set_ip_cidr_accept_empty) : null,
 			invert: strToBool(cfg.invert),
 			outbound: get_outbound(cfg.outbound),
-			action: cfg.action,
+			action: action,
 			server: get_resolver(cfg.server),
 			strategy: cfg.domain_strategy,
 			disable_cache: strToBool(cfg.dns_disable_cache),
@@ -638,8 +830,307 @@ if (!isEmpty(main_node)) {
 			answer: cfg.predefined_answer,
 			ns: cfg.predefined_ns,
 			extra: cfg.predefined_extra
-		});
+		};
+		const has_response_filter = !isEmpty(cfg.ip_cidr) || strToBool(cfg.ip_is_private) ||
+			rule.rule_set_ip_cidr_accept_empty || response_ip_set;
+		const response_query_types = parse_dnsresponsequery(cfg.query_type);
+		const lower_route_options = pending_dns_route_options && action === 'route' &&
+			modern_dns_rules && has_response_filter && length(response_query_types);
+		if (pending_dns_route_options && !lower_route_options) {
+			push(config.dns.rules, pending_dns_route_options);
+			pending_dns_route_options = null;
+			flushed_dns_route_options = true;
+		}
+		if (flushed_dns_route_options && action === 'route' && modern_dns_rules && has_response_filter)
+			die(sprintf("DNS rule '%s' has a response-IP filter after an earlier route-options rule. This option sequence cannot be migrated safely; refusing to replace the running configuration.\n", cfg.label || cfg['.name']));
+
+		const redundant_strategy = modern_dns_rules && !has_preceding_strategy_override &&
+			cfg.domain_strategy === dns_default_strategy;
+
+		/* The global DNS strategy already applies to this rule unless an earlier
+		 * route-options rule overrides it. Keeping the duplicate legacy option makes
+		 * sing-box 1.14 reject configurations containing query_type.
+		 */
+		if (redundant_strategy)
+			rule.strategy = null;
+
+		if (action === 'route-options' && modern_dns_rules && !has_response_filter) {
+			if (!isEmpty(rule.strategy))
+				die(sprintf("DNS rule '%s' uses route-options strategy before modern response matching; use the DNS global strategy.\n", cfg.label || cfg['.name']));
+			pending_dns_route_options = rule;
+			return;
+		}
+
+		if (modern_dns_rules && !isEmpty(cfg.domain_strategy) && !redundant_strategy) {
+			/* An explicit A or AAAA request does not use address-family ordering.
+			 * Scope these rules to DNS ingress because 1.14 also applies query_type
+			 * to internal lookups, which did not match such rules in 1.13.
+			 */
+			const per_rule_only_family = cfg.domain_strategy === 'ipv4_only' ? 4 :
+				cfg.domain_strategy === 'ipv6_only' ? 6 : null;
+			const query_types = parse_dnsquery(cfg.query_type);
+			let family_types = { ipv4: [], ipv6: [] };
+			let supported_query_types = !isEmpty(query_types);
+			for (let query_type in query_types) {
+				const query_name = (type(query_type) === 'string') ? uc(query_type) : query_type;
+				if (query_name === 'A' || query_name === 1)
+					push(family_types.ipv4, query_type);
+				else if (query_name === 'AAAA' || query_name === 28)
+					push(family_types.ipv6, query_type);
+				else
+					supported_query_types = false;
+			}
+
+			const global_only_family = dns_default_strategy === 'ipv4_only' ? 4 :
+				dns_default_strategy === 'ipv6_only' ? 6 : null;
+			const preferences = ['prefer_ipv4', 'prefer_ipv6'];
+			const simple_strategy_route = action === 'route' &&
+				(per_rule_only_family || cfg.domain_strategy in preferences) &&
+				!strToInt(cfg.ip_version) && !strToBool(cfg.invert) && !has_response_filter &&
+				!has_rule_set && supported_query_types;
+
+			if (simple_strategy_route) {
+				const allowed_ipv4 = per_rule_only_family !== 6 ? family_types.ipv4 : [];
+				const allowed_ipv6 = per_rule_only_family !== 4 ? family_types.ipv6 : [];
+				const allowed_query_types = [...allowed_ipv4, ...allowed_ipv6];
+				const blocked_query_types = per_rule_only_family === 4 ? family_types.ipv6 :
+					per_rule_only_family === 6 ? family_types.ipv4 : [];
+				const global_conflict = (global_only_family === 4 && length(allowed_ipv6)) ||
+					(global_only_family === 6 && length(allowed_ipv4));
+
+				/* Modern DNS rules cannot override a global only-family policy with
+				 * the legacy per-rule strategy action.
+				 */
+				if (!global_conflict) {
+					rule.strategy = null;
+					rule.inbound = 'dns-in';
+					if (length(blocked_query_types)) {
+						if (length(allowed_query_types)) {
+							const allowed_rule = { ...rule };
+							allowed_rule.query_type = allowed_query_types;
+							push(config.dns.rules, allowed_rule);
+						}
+						const blocked_rule = { ...rule };
+						blocked_rule.query_type = blocked_query_types;
+						blocked_rule.action = 'predefined';
+						blocked_rule.server = null;
+						blocked_rule.disable_cache = null;
+						blocked_rule.rewrite_ttl = null;
+						blocked_rule.client_subnet = null;
+						blocked_rule.method = null;
+						blocked_rule.no_drop = null;
+						blocked_rule.rcode = 'NOERROR';
+						blocked_rule.answer = null;
+						blocked_rule.ns = null;
+						blocked_rule.extra = null;
+						push(config.dns.rules, blocked_rule);
+					} else {
+						rule.query_type = allowed_query_types;
+						push(config.dns.rules, rule);
+					}
+					return;
+				}
+			}
+
+			die(sprintf("DNS rule '%s' has a nonredundant domain strategy that cannot be represented safely with this DNS matcher. Use an equivalent global strategy or disable the features that require modern DNS matching.\n", cfg.label || cfg['.name']));
+		}
+
+		if (source_ip_set && modern_dns_rules) {
+			if (!source_context_added) {
+				push(config.dns.servers, { tag: 'local-matching-context', type: 'hosts', path: '/dev/null' });
+				push(config.dns.rules, { action: 'evaluate', server: 'local-matching-context', tag: 'local-ip-match-context', disable_cache: true });
+				source_context_added = true;
+			}
+			const source_rule = { ...rule, match_response: 'local-ip-match-context' };
+			source_rule.action = action;
+			source_rule.server = action === 'route' ? rule.server : null;
+			source_rule.rule_set_ip_cidr_match_source = true;
+			source_rule.rule_set_ip_cidr_accept_empty = null;
+			push(config.dns.rules, source_rule);
+			return;
+		}
+
+		if (has_response_filter && modern_dns_rules) {
+			if (has_rule_set && !response_ip_set &&
+			    !(rule_set_metadata.known && !rule_set_metadata.has_ip))
+				die(sprintf("DNS rule '%s' combines destination IP matching with a rule set; enable destination-IP rule-set matching only for a pure IP-CIDR set.\n", cfg.label || cfg['.name']));
+			const inverted = strToBool(cfg.invert);
+			const address_query = { query_type: ['A', 'AAAA', 'HTTPS'] };
+			if (!inverted && !length(response_query_types))
+				return;
+			const domain_matcher = !isEmpty(rule.domain) || !isEmpty(rule.domain_suffix) ||
+				!isEmpty(rule.domain_keyword) || !isEmpty(rule.domain_regex);
+			const request_matcher = { ...rule };
+			for (let key in ['ip_cidr', 'ip_is_private', 'rule_set_ip_cidr_accept_empty',
+				'action', 'server', 'strategy', 'disable_cache', 'rewrite_ttl', 'client_subnet',
+				'method', 'no_drop', 'rcode', 'answer', 'ns', 'extra', 'invert'])
+				request_matcher[key] = null;
+			if (response_ip_set || !rule_set_metadata.known || rule_set_metadata.has_ip)
+				request_matcher.rule_set = null;
+
+			/* sing-box 1.13 only applies DNS address filters to A, AAAA and HTTPS.
+			 * For non-route actions, preserve request-side matching and do not add an
+			 * evaluate query; route-options can still continue to a later DNS route.
+			 */
+			if (action !== 'route') {
+				if (response_ip_set)
+					die(sprintf("DNS rule '%s' uses destination-IP rule-set matching with a non-route action, which cannot be migrated safely.\n", cfg.label || cfg['.name']));
+				let matcher = { ...request_matcher, query_type: response_query_types };
+				if (inverted)
+					matcher = domain_matcher ? {
+						type: 'logical', mode: 'and',
+						rules: [address_query, { ...request_matcher, invert: true }]
+					} : address_query;
+				push(config.dns.rules, {
+					...matcher, action: action, disable_cache: rule.disable_cache,
+					rewrite_ttl: rule.rewrite_ttl, client_subnet: rule.client_subnet,
+					method: rule.method, no_drop: rule.no_drop, rcode: rule.rcode,
+					answer: rule.answer, ns: rule.ns, extra: rule.extra
+				});
+				return;
+			}
+
+			const response_tag = 'cfg-' + cfg['.name'] + '-dns-response';
+			const accept_empty = response_ip_set && strToBool(cfg.rule_set_ip_cidr_accept_empty);
+			const anonymous_response = inverted || accept_empty;
+			const untagged_evaluation = anonymous_response;
+			const response_context = untagged_evaluation ? true : response_tag;
+			let evaluate_matcher = { ...request_matcher, query_type: response_query_types };
+			if (inverted) {
+				/* Legacy pre-matching defers a destination IP-only condition. A domain
+				 * predicate can decide the inverse before the DNS request is sent.
+				 */
+				evaluate_matcher = address_query;
+				if (!response_ip_set && domain_matcher)
+					evaluate_matcher = {
+						type: 'logical', mode: 'and',
+						rules: [address_query, { ...request_matcher, invert: true }]
+					};
+			}
+
+			let evaluate_branches = [{ matcher: evaluate_matcher, options: null, tag: response_tag }];
+			let route_options_matcher = {};
+			let has_route_options_matcher = false;
+			if (lower_route_options) {
+				for (let key in ['query_type', 'domain', 'domain_suffix', 'domain_keyword', 'domain_regex', 'invert'])
+					route_options_matcher[key] = pending_dns_route_options[key];
+				for (let key in ['ip_version', 'network', 'protocol', 'port', 'port_range', 'source_ip_cidr',
+					'source_ip_is_private', 'ip_cidr', 'ip_is_private', 'source_port', 'source_port_range',
+					'process_name', 'process_path', 'process_path_regex', 'user', 'rule_set', 'outbound'])
+					if (!isEmpty(pending_dns_route_options[key]))
+						die(sprintf("DNS rule '%s' has route-options predicates beyond domain/query type before response-IP matching; refusing an ambiguous migration.\n", cfg.label || cfg['.name']));
+
+				has_route_options_matcher = !isEmpty(route_options_matcher.query_type) ||
+					!isEmpty(route_options_matcher.domain) || !isEmpty(route_options_matcher.domain_suffix) ||
+					!isEmpty(route_options_matcher.domain_keyword) || !isEmpty(route_options_matcher.domain_regex);
+				if (inverted || accept_empty)
+					die(sprintf("DNS rule '%s' combines route-options with inverted or accept-empty response-IP matching, which cannot be migrated safely.\n", cfg.label || cfg['.name']));
+				const with_options_matcher = has_route_options_matcher ? {
+					type: 'logical', mode: 'and', rules: [evaluate_matcher, route_options_matcher]
+				} : evaluate_matcher;
+				evaluate_branches = [{
+					matcher: with_options_matcher,
+					options: pending_dns_route_options,
+					tag: response_tag + '-route-options'
+				}];
+				if (has_route_options_matcher)
+					push(evaluate_branches, {
+						matcher: {
+							type: 'logical', mode: 'and', rules: [evaluate_matcher, {
+								type: 'logical', mode: 'and', rules: [route_options_matcher], invert: true
+							}]
+						},
+						options: null,
+						tag: response_tag + '-default'
+					});
+			}
+
+			for (let branch in evaluate_branches) {
+				const evaluate_rule = { ...branch.matcher };
+				evaluate_rule.action = 'evaluate';
+				evaluate_rule.server = rule.server || get_resolver(dns_default_server || 'default-dns');
+				evaluate_rule.tag = untagged_evaluation ? null : branch.tag;
+				evaluate_rule.disable_cache = rule.disable_cache || branch.options?.disable_cache;
+				evaluate_rule.rewrite_ttl = rule.rewrite_ttl !== null ? rule.rewrite_ttl : branch.options?.rewrite_ttl;
+				evaluate_rule.client_subnet = rule.client_subnet || branch.options?.client_subnet;
+				push(config.dns.rules, evaluate_rule);
+
+				/* Missing responses must not fall through to another resolver. The explicit
+				 * address query types make invert match only an absent evaluated response.
+				 */
+				const branch_response_context = untagged_evaluation ? true : branch.tag;
+				push(config.dns.rules, {
+					type: 'logical',
+					mode: 'and',
+					rules: [branch.matcher, { ...address_query, match_response: branch_response_context, invert: true }],
+					action: 'predefined',
+					rcode: 'SERVFAIL'
+				});
+			}
+
+			const response_rule = { ...rule };
+			response_rule.match_response = response_context;
+			response_rule.query_type = inverted ? rule.query_type : response_query_types;
+			if (has_rule_set && rule_set_metadata.known && !rule_set_metadata.has_ip &&
+			    !explicit_response_ip_set)
+				response_rule.rule_set = null;
+			response_rule.action = 'respond';
+			response_rule.server = null;
+			response_rule.strategy = null;
+			response_rule.disable_cache = null;
+			response_rule.rewrite_ttl = null;
+			response_rule.client_subnet = null;
+			response_rule.rule_set_ip_cidr_accept_empty = null;
+			response_rule.invert = null;
+			if (response_ip_set)
+				response_rule.rule_set_ip_cidr_match_source = null;
+			if (anonymous_response) {
+				let response_matcher = { ...response_rule, action: null };
+				if (accept_empty) {
+					const empty = { match_response: true, ip_accept_any: true, invert: true };
+					const empty_request = { ...request_matcher, query_type: rule.query_type || address_query.query_type };
+					response_matcher = {
+						type: 'logical', mode: 'or',
+						rules: [response_matcher, { type: 'logical', mode: 'and', rules: [empty_request, empty] }]
+					};
+				}
+				response_matcher.invert = inverted;
+				push(config.dns.rules, {
+					type: 'logical', mode: 'and',
+					rules: [evaluate_matcher, response_matcher],
+					action: 'respond'
+				});
+			} else if (lower_route_options) {
+				for (let branch in evaluate_branches) {
+					const branch_response_rule = { ...response_rule };
+					branch_response_rule.match_response = branch.tag;
+					push(config.dns.rules, branch_response_rule);
+				}
+			} else {
+				response_rule.match_response = evaluate_branches[0].tag;
+				push(config.dns.rules, response_rule);
+			}
+
+			if (lower_route_options) {
+				const not_evaluated = { type: 'logical', mode: 'and', rules: [evaluate_matcher], invert: true };
+				const deferred_route_options = {
+					type: 'logical', mode: 'and',
+					rules: has_route_options_matcher ? [route_options_matcher, not_evaluated] : [not_evaluated],
+					action: 'route-options',
+					disable_cache: pending_dns_route_options.disable_cache,
+					rewrite_ttl: pending_dns_route_options.rewrite_ttl,
+					client_subnet: pending_dns_route_options.client_subnet
+				};
+				push(config.dns.rules, deferred_route_options);
+				pending_dns_route_options = null;
+				flushed_dns_route_options = true;
+			}
+		} else {
+			push(config.dns.rules, rule);
+		}
 	});
+	if (pending_dns_route_options)
+		push(config.dns.rules, pending_dns_route_options);
 
 	if (isEmpty(config.dns.rules))
 		config.dns.rules = null;
@@ -1014,16 +1505,25 @@ if (!isEmpty(main_node)) {
 		if (cfg.enabled !== '1')
 			return null;
 
-		push(config.route.rule_set, {
+		const ruleset = {
 			type: cfg.type,
 			tag: 'cfg-' + cfg['.name'] + '-rule',
 			format: cfg.format,
 			path: cfg.path,
 			url: cfg.url,
-			download_detour: get_outbound(cfg.outbound),
 			update_interval: cfg.update_interval
-		});
+		};
+		if (cfg.type === 'remote') {
+			const explicit_outbound = get_outbound(cfg.outbound);
+			if (!isEmpty(explicit_outbound))
+				ruleset.http_client = get_ruleset_http_client(explicit_outbound);
+			else
+				get_ruleset_http_client(null);
+		}
+		push(config.route.rule_set, ruleset);
 	});
+	if (!isEmpty(config.http_clients))
+		config.route.default_http_client = get_ruleset_http_client(null);
 }
 /* Routing rules end */
 
@@ -1034,12 +1534,11 @@ if (routing_mode in ['bypass_mainland_china', 'custom']) {
 			enabled: true,
 			path: RUN_DIR + '/cache.db',
 			store_fakeip: fakeip.active ? true : null,
-			store_rdrc: strToBool(cache_file_store_rdrc),
-			rdrc_timeout: strToTime(cache_file_rdrc_timeout),
+			store_dns: (routing_mode === 'custom') ? strToBool(cache_file_store_dns) : null,
 		}
 	};
 }
 /* Experimental end */
 
 system('mkdir -p ' + RUN_DIR);
-writefile(RUN_DIR + '/sing-box-c.json', sprintf('%.J\n', removeBlankAttrs(config)));
+writefile(ARGV[0] || RUN_DIR + '/sing-box-c.json', sprintf('%.J\n', removeBlankAttrs(config)));

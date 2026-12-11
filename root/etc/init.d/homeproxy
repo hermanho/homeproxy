@@ -52,7 +52,14 @@ start_service() {
 
 	if [ "$outbound_node" != "nil" ]; then
 		# Generate/Validate client config
-		if ! ucode -S "$HP_DIR/scripts/generate_client.uc" 2>>"$LOG_PATH"; then
+		if [ "$routing_mode" = "custom" ] && [ -n "${reload_candidate_file:-}" ]; then
+			# reload_service owns this checked file until it is installed.
+			if ! mv -f "$reload_candidate_file" "$RUN_DIR/sing-box-c.json"; then
+				log "Error: failed to install checked client configuration."
+				return 1
+			fi
+			reload_candidate_file=""
+		elif ! ucode -S "$HP_DIR/scripts/generate_client.uc" 2>>"$LOG_PATH"; then
 			log "Error: failed to generate client configuration."
 			return 1
 		fi
@@ -253,8 +260,10 @@ start_service() {
 		mkdir -p "$HP_DIR/certs"
 	fi
 
-	# Update permissions for ujail
-	chown -R sing-box:sing-box "$RUN_DIR"
+	# Update permissions for ujail; Custom client runs as root.
+	if [ "$routing_mode" != "custom" ] || [ "$server_enabled" = "1" ]; then
+		chown -R sing-box:sing-box "$RUN_DIR"
+	fi
 
 	# Setup firewall
 	ucode "$HP_DIR/scripts/firewall_pre.uc"
@@ -336,11 +345,49 @@ service_stopped() {
 	ip tuntap del mode tun name "$tun_name" 2>"/dev/null"
 }
 
+preflight_reload_config() {
+	config_load "$CONF"
+
+	local routing_mode outbound_node server_enabled
+	config_get routing_mode "config" "routing_mode" "bypass_mainland_china"
+	[ "$routing_mode" = "custom" ] || return 0
+	config_get outbound_node "routing" "default_outbound" "nil"
+	config_get_bool server_enabled "server" "enabled" "0"
+	[ "$outbound_node" = "nil" ] && [ "$server_enabled" = "0" ] && return 0
+
+	mkdir -p "$RUN_DIR"
+	local candidate_file
+	candidate_file="$(mktemp "$RUN_DIR/.sing-box-c.preflight.XXXXXX")" || return 1
+
+	if ! ucode -S "$HP_DIR/scripts/generate_client.uc" "$candidate_file" 2>>"$LOG_PATH" ||
+	   [ ! -s "$candidate_file" ] || ! "$PROG" check --config "$candidate_file" 2>>"$LOG_PATH"; then
+		rm -f "$candidate_file"
+		log "Error: rejected Custom configuration; existing service was left running."
+		return 1
+	fi
+
+	if [ -s "$RUN_DIR/sing-box-c.json" ] &&
+	   ! ucode -S "$HP_DIR/scripts/check_remote_dns_reload.uc" "$RUN_DIR/sing-box-c.json" "$candidate_file" 2>>"$LOG_PATH"; then
+		rm -f "$candidate_file"
+		log "Error: rejected unverified remote DNS rule-set change; existing service was left running."
+		return 1
+	fi
+
+	# rc.common invokes start_service in this shell; keep the checked file until
+	# it is installed or the reload has finished.
+	reload_candidate_file="$candidate_file"
+}
+
 reload_service() {
+	local reload_candidate_file=""
 	log "Reloading service..."
 
+	preflight_reload_config || return 1
 	stop
-	start
+	local result=0
+	start || result=$?
+	[ -z "$reload_candidate_file" ] || rm -f "$reload_candidate_file"
+	return "$result"
 }
 
 service_triggers() {
